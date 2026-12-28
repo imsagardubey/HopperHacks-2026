@@ -42,9 +42,15 @@ import matplotlib.animation as animation
 import matplotlib.gridspec as gridspec
 import numpy as np
 
-from csi_processing import parse_csi_line, iq_to_amplitude, SlidingWindow, open_serial
+from csi_processing import parse_csi_line, iq_to_amplitude, get_active_subcarriers, SlidingWindow, open_serial
 from presence_detector import PresenceDetector
 from fusion_state import FusionDetector, FusionState
+
+try:
+    from cnn_detector import CNNPresenceDetector
+    _CNN_AVAILABLE = True
+except ImportError:
+    _CNN_AVAILABLE = False
 
 # --- Configuration ---
 PLOT_HISTORY = 500
@@ -95,6 +101,10 @@ class DashboardState:
         self.target_mac = None
         self.mac_counts = {}
         self.mac_locked = False
+
+        # CNN detector (initialized later if model available)
+        self.cnn_detector = None
+        self.cnn_status = "CNN: off"
 
 
 def serial_reader_thread(state, fusion, port, baud, csv_file):
@@ -148,6 +158,17 @@ def serial_reader_thread(state, fusion, port, baud, csv_file):
                         state.amp_history[sc].append(amplitudes[sc])
 
                 state.window.add(amplitudes)
+
+                # Feed CNN detector with active subcarrier amplitudes
+                if state.cnn_detector is not None:
+                    active = get_active_subcarriers(amplitudes)
+                    state.cnn_detector.add_frame(active)
+                    fill = state.cnn_detector.buffer_fill_ratio()
+                    if fill < 1.0:
+                        state.cnn_status = f"CNN: {fill*100:.0f}%"
+                    else:
+                        state.cnn_status = "CNN: active"
+
                 features = state.window.compute_features()
 
                 if features is not None and state.window.count() >= state.effective_window_size // 2:
@@ -165,10 +186,25 @@ def serial_reader_thread(state, fusion, port, baud, csv_file):
                             state.variance_history.append(result['variance'])
                             state.threshold_history.append(result['threshold'])
                             state.detection_history.append(1 if result['present'] else 0)
-                            # Update fusion with CSI detection
+
+                            # Combine threshold + CNN detection
+                            final_detected = result['present']
+                            final_confidence = result['confidence']
+
+                            if state.cnn_detector is not None:
+                                cnn_result = state.cnn_detector.infer()
+                                if cnn_result is not None:
+                                    pp = cnn_result['present_prob']
+                                    if pp > 0.6:
+                                        final_detected = True
+                                        final_confidence = pp
+                                    elif pp < 0.4:
+                                        final_detected = False
+                                        final_confidence = 1.0 - pp
+
                             fusion.update_csi(
-                                detected=result['present'],
-                                confidence=result['confidence'],
+                                detected=final_detected,
+                                confidence=final_confidence,
                                 variance=result['variance'],
                                 threshold=result['threshold']
                             )
@@ -321,20 +357,22 @@ def create_fusion_dashboard(state, fusion, calibration_file, expected_rate=100,
             fusion_info = fusion.get_state()
             state_name = fusion_info['state'].value
 
+            cnn_str = state.cnn_status
+
             if state.is_calibrating:
                 status = (f"CALIBRATING  |  Samples: {len(state.calibration_variances)}  |  "
-                          f"Press 'c' to finish")
+                          f"Press 'c' to finish  |  {cnn_str}")
             elif state.calibrated:
                 last_var = var_data[-1] if var_data else 0
                 cam_str = f"Camera: {'ON' if fusion_info['camera_detected'] else 'OFF'}"
-                status = (f"{state_name}  |  {cam_str}  |  "
+                status = (f"{state_name}  |  {cam_str}  |  {cnn_str}  |  "
                           f"Variance: {last_var:.4f}  |  "
                           f"Threshold: {state.detector.threshold:.4f}  |  "
                           f"{state.packets_per_sec} pkt/s  |  Total: {state.total_packets}")
             else:
                 mac_info = f"MAC: {state.target_mac}" if state.mac_locked else "Detecting MAC..."
                 cam_str = f"Camera: {'ON' if use_camera else 'OFF'}"
-                status = (f"NOT CALIBRATED — press 'c'  |  {mac_info}  |  {cam_str}  |  "
+                status = (f"NOT CALIBRATED — press 'c'  |  {mac_info}  |  {cam_str}  |  {cnn_str}  |  "
                           f"{state.packets_per_sec} pkt/s  |  Total: {state.total_packets}")
 
             status_text.set_text(status)
@@ -372,6 +410,12 @@ def main():
                         help='Run without camera (CSI-only mode)')
     parser.add_argument('--expected-rate', type=int, default=100,
                         help='Expected CSI packet rate in pkt/s (default: 100)')
+    parser.add_argument('--no-cnn', action='store_true',
+                        help='Disable CNN model inference (threshold-only mode)')
+    parser.add_argument('--cnn-interval', type=float, default=1.0,
+                        help='CNN inference interval in seconds (default: 1.0)')
+    parser.add_argument('--model-path', type=str, default=None,
+                        help='Path to CNN model weights (.pt file)')
     args = parser.parse_args()
 
     os.makedirs(args.output, exist_ok=True)
@@ -380,6 +424,29 @@ def main():
 
     state = DashboardState()
     fusion = FusionDetector()
+
+    # Initialize CNN detector
+    if not args.no_cnn and _CNN_AVAILABLE:
+        model_path = args.model_path
+        if model_path is None:
+            model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      '..', 'models', 'best_DP_NLOS_binary.pt')
+        if os.path.exists(model_path):
+            try:
+                state.cnn_detector = CNNPresenceDetector(
+                    model_path=model_path,
+                    inference_interval=args.cnn_interval,
+                )
+                state.cnn_status = "CNN: warming up..."
+            except Exception as e:
+                print(f"Warning: Could not load CNN model: {e}")
+                print("Falling back to threshold-only detection")
+        else:
+            print(f"CNN model not found at {model_path}, using threshold-only detection")
+    elif args.no_cnn:
+        print("CNN disabled (--no-cnn)")
+    elif not _CNN_AVAILABLE:
+        print("CNN unavailable (torch not installed), using threshold-only detection")
 
     if args.mac:
         state.target_mac = args.mac
