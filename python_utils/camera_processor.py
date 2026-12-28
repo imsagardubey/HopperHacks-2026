@@ -1,16 +1,50 @@
 """
 Camera Processor — MediaPipe Pose detection in a background thread.
 
-Captures frames from a USB webcam, runs MediaPipe Pose (33 landmarks),
+Captures frames from a USB webcam, runs MediaPipe PoseLandmarker (33 landmarks),
 draws skeleton overlay, and updates the FusionDetector with results.
+
+Uses the MediaPipe Tasks Vision API (0.10.x+).
 """
 
+import os
 import threading
 import time
 
 import cv2
 import mediapipe as mp
 import numpy as np
+
+from mediapipe.tasks.python import BaseOptions
+from mediapipe.tasks.python.vision import (
+    PoseLandmarker,
+    PoseLandmarkerOptions,
+    PoseLandmarksConnections,
+    RunningMode,
+)
+
+# Pose landmark connections for drawing skeleton
+_POSE_CONNECTIONS = PoseLandmarksConnections.POSE_LANDMARKS
+
+# Model path — look next to this script
+_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pose_landmarker_lite.task')
+
+
+def _draw_landmarks(frame, landmarks, connections, w, h):
+    """Draw pose landmarks and connections on a BGR frame."""
+    points = {}
+    for i, lm in enumerate(landmarks):
+        px, py = int(lm.x * w), int(lm.y * h)
+        points[i] = (px, py)
+        vis = lm.visibility if hasattr(lm, 'visibility') else 1.0
+        if vis > 0.5:
+            cv2.circle(frame, (px, py), 4, (0, 255, 0), -1)
+
+    for conn in connections:
+        start_idx = conn.start
+        end_idx = conn.end
+        if start_idx in points and end_idx in points:
+            cv2.line(frame, points[start_idx], points[end_idx], (0, 255, 0), 2)
 
 
 class CameraProcessor:
@@ -25,12 +59,15 @@ class CameraProcessor:
         self.running = False
         self._thread = None
 
-        self.mp_pose = mp.solutions.pose
-        self.mp_drawing = mp.solutions.drawing_utils
-        self.mp_drawing_styles = mp.solutions.drawing_styles
-
     def start(self):
         """Start the camera processing thread."""
+        if not os.path.exists(_MODEL_PATH):
+            print(f"[Camera] Error: Model not found at {_MODEL_PATH}")
+            print("[Camera] Download it with:")
+            print("  curl -L -o python_utils/pose_landmarker_lite.task "
+                  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+                  "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task")
+            return
         self.running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -49,52 +86,54 @@ class CameraProcessor:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
         fps_counter = 0
         fps_start = time.time()
 
-        print(f"[Camera] Opened camera {self.camera_index} "
-              f"({int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))})")
+        print(f"[Camera] Opened camera {self.camera_index} ({w}x{h})")
 
-        with self.mp_pose.Pose(
-            static_image_mode=False,
-            model_complexity=1,
-            enable_segmentation=False,
-            min_detection_confidence=self.min_detection_confidence,
-            min_tracking_confidence=self.min_tracking_confidence
-        ) as pose:
+        options = PoseLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=_MODEL_PATH),
+            running_mode=RunningMode.VIDEO,
+            min_pose_detection_confidence=self.min_detection_confidence,
+            min_tracking_confidence=self.min_tracking_confidence,
+        )
 
+        with PoseLandmarker.create_from_options(options) as landmarker:
             while self.running:
                 ret, frame = cap.read()
                 if not ret:
                     time.sleep(0.01)
                     continue
 
+                # Convert BGR to RGB for MediaPipe
                 rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = pose.process(rgb_frame)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+
+                timestamp_ms = int(time.time() * 1000)
+                results = landmarker.detect_for_video(mp_image, timestamp_ms)
 
                 detected = False
                 confidence = 0.0
                 landmarks_array = None
 
-                if results.pose_landmarks:
+                if results.pose_landmarks and len(results.pose_landmarks) > 0:
+                    lms = results.pose_landmarks[0]  # First detected person
                     detected = True
-                    visibilities = [lm.visibility for lm in results.pose_landmarks.landmark]
+
+                    visibilities = [lm.visibility for lm in lms]
                     confidence = sum(visibilities) / len(visibilities)
 
                     landmarks_array = np.array([
                         [lm.x, lm.y, lm.z, lm.visibility]
-                        for lm in results.pose_landmarks.landmark
+                        for lm in lms
                     ])
 
-                    self.mp_drawing.draw_landmarks(
-                        frame,
-                        results.pose_landmarks,
-                        self.mp_pose.POSE_CONNECTIONS,
-                        landmark_drawing_spec=self.mp_drawing_styles
-                            .get_default_pose_landmarks_style()
-                    )
+                    _draw_landmarks(frame, lms, _POSE_CONNECTIONS, w, h)
 
-                # Draw fusion state overlay on frame
+                # Draw fusion state overlay
                 state_info = self.fusion.get_state()
                 state_name = state_info['state'].value
                 color_map = {
